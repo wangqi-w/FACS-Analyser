@@ -63,7 +63,7 @@ def asinh_ticks(cof, vmax=262144):
 
 
 CONSTRUCT_NAMES = {1: "pSyn-GFP", 2: "pTEF1-GFP", 3: "pSyn-RFP", 4: "pTEF1-RFP"}
-TUBE_RE = re.compile(r"^\s*G\s*(\d+)\s*[-_ ]?\s*#\s*(\d+)\s*-\s*(\d+)\s*$", re.IGNORECASE)
+TUBE_RE = re.compile(r"^\s*G\s*(\d+)\s*[-_ ]?\s*#\s*(\d+)\s*-\s*(\d+)(?:\s*#\s*\d+)?\s*$", re.IGNORECASE)
 
 
 def replicate_group(tube: str) -> str:
@@ -84,11 +84,10 @@ def fmt_int(n):
 # Sidebar: data input & settings
 # --------------------------------------------------------------------------------------
 st.sidebar.title("Parameters")
-st.sidebar.caption("S. cerevisiae synthetic reporter constructs, FACS Canto")
 
 uploads = st.sidebar.file_uploader("Upload .fcs files", type=["fcs"], accept_multiple_files=True)
 use_example = st.sidebar.checkbox(
-    "Use bundled example data", value=not uploads and EXAMPLE_DIR.exists(), disabled=not EXAMPLE_DIR.exists()
+    "Use bundled example data", value=False, disabled=not EXAMPLE_DIR.exists()
 )
 
 files = {}
@@ -658,24 +657,34 @@ with tab_res:
         txt = [f"{x:,.0f}" if x >= 1 else f"{x:.{-int(np.floor(np.log10(x)))}f}" for x in vals]
         return dict(type="log", tickvals=vals, ticktext=txt, range=[lo - 0.05, hi + 0.05], minor=dict(showgrid=False))
 
-    a = agg[(agg.rel_mean > 0) & (agg.role == "Sample")]
-    pts = nb[(nb[f"rel. {norm_gene}"] > 0) & (nb.role == "Sample")]
+    compare = st.radio("Compare", ["All samples", "pSyn only", "pTEF1 only"], horizontal=True, key="bn_compare")
+    promoter = {"pSyn only": "PSYN", "pTEF1 only": "PTEF1"}.get(compare)
+
+    def keep_group(gname):
+        return promoter is None or promoter in str(gname).upper().replace(" ", "")
+
+    a = agg[(agg.rel_mean > 0) & (agg.role == "Sample") & agg.index.map(keep_group)]
+    a = a.assign(_p=a.index.str.upper().str.contains("PTEF1").astype(int)).sort_values(["_p", "fluorophore", "rel_mean"],
+                                                                                         ascending=[True, True, False])
+    pts = nb[(nb[f"rel. {norm_gene}"] > 0) & (nb.role == "Sample") & nb.group.map(keep_group)]
+    if a.empty:
+        st.info(f"No samples match '{compare}'. Group names must contain 'pSyn' or 'pTEF1'.")
     fig = go.Figure(go.Bar(x=a.index, y=a.rel_mean, error_y=dict(type="data", array=a.rel_sd.fillna(0)),
                            marker_color=[GREEN if f == "GFP" else RED for f in a.fluorophore]))
     fig.add_trace(go.Scatter(x=pts.group, y=pts[f"rel. {norm_gene}"], mode="markers",
                              marker=dict(color="black", size=6), showlegend=False))
     lows = (a.rel_mean - a.rel_sd.fillna(0)).clip(lower=a.rel_mean.min() / 2 if len(a) else 1)
-    fig.update_layout(title=f"Reporter signal relative to {norm_gene} ({norm_gene}-mNG for GFP, {norm_gene}-mSc for RFP)",
+    fig.update_layout(title=f"{compare}: reporter signal relative to {norm_gene} ({norm_gene}-mNG for GFP, {norm_gene}-mSc for RFP)",
                       yaxis=decade_axis(np.r_[a.rel_mean.values, pts[f"rel. {norm_gene}"].values, lows.values,
                                               (a.rel_mean + a.rel_sd.fillna(0)).values]),
-                      yaxis_title=f"{norm_gene} equivalents", height=440, showlegend=False,
-                      margin=dict(l=10, r=10, t=50, b=10))
+                      yaxis_title=f"{norm_gene} equivalents", height=520, showlegend=False,
+                      xaxis=dict(tickangle=-40, automargin=True), margin=dict(l=10, r=10, t=50, b=120))
     st.plotly_chart(fig, width="stretch")
-    p = nb[(nb["signal − bg"] > 0) & (nb.role == "Sample") & (nb[f"rel. {norm_gene}"] > 0)]
-    fig = px.scatter(p, x=f"rel. {norm_gene}", y="rCV", color="fluorophore", hover_name="tube",
+    p = nb[(nb["signal − bg"] > 0) & (nb.role == "Sample") & (nb[f"rel. {norm_gene}"] > 0) & nb.group.map(keep_group)]
+    fig = px.scatter(p, x=f"rel. {norm_gene}", y="rCV", color="fluorophore", hover_name="tube", hover_data=["group"],
                      color_discrete_map={"GFP": GREEN, "RFP": RED})
     fig.update_traces(marker_size=11)
-    fig.update_layout(title="Noise vs intensity (reporter channel)", height=400, margin=dict(l=10, r=10, t=50, b=10),
+    fig.update_layout(title=f"{compare}: noise vs intensity (reporter channel)", height=400, margin=dict(l=10, r=10, t=50, b=10),
                       xaxis=decade_axis(p[f"rel. {norm_gene}"].values), xaxis_title=f"{norm_gene} equivalents",
                       yaxis_title="robust CV")
     st.plotly_chart(fig, width="stretch")
