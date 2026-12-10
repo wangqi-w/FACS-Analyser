@@ -35,7 +35,7 @@ from facs_core import (
 )
 from report import diva_figure, fig_to_bytes, multi_pdf
 
-st.set_page_config(page_title="Yeast Reporter FACS Analyser", page_icon="🧫", layout="wide")
+st.set_page_config(page_title="FACS Analyser", page_icon="🧫", layout="wide")
 
 GREEN = "#2a9d4b"
 RED = "#d1495b"
@@ -83,7 +83,7 @@ def fmt_int(n):
 # --------------------------------------------------------------------------------------
 # Sidebar: data input & settings
 # --------------------------------------------------------------------------------------
-st.sidebar.title("🧫 FACS Analyser")
+st.sidebar.title("Parameters")
 st.sidebar.caption("S. cerevisiae synthetic reporter constructs, FACS Canto")
 
 uploads = st.sidebar.file_uploader("Upload .fcs files", type=["fcs"], accept_multiple_files=True)
@@ -99,7 +99,7 @@ if use_example and not uploads:
         files[p.name] = p.read_bytes()
 
 if not files:
-    st.title("Yeast Reporter FACS Analyser")
+    st.title("FACS Analyser")
     st.info("Upload one or more FCS files in the sidebar to start (background strains, reference ladder and samples from the same session).")
     st.markdown(
         """
@@ -250,7 +250,7 @@ if sheet_key not in st.session_state:
     st.session_state[sheet_key] = default_sheet()
 
 first_meta = next(iter(fcs.values())).meta
-st.title("Yeast Reporter FACS Analyser")
+st.title("FACS Analyser")
 st.caption(
     f"Experiment **{first_meta.get('EXPERIMENT NAME', '-')}** · date {first_meta.get('$DATE', '-')} · "
     f"cytometer {first_meta.get('$CYT', '-')} · {len(fcs)} files · green = `{ch_green}` · red = `{ch_red}`"
@@ -644,23 +644,40 @@ with tab_res:
 
     # ---------- plots
     st.subheader("Brightness and noise")
-    a = agg[agg.rel_mean > 0]
+
+    def decade_axis(values):
+        """Log axis labelled only at powers of ten, written as plain numbers (0.001, 0.01, 0.1, 1 ...)."""
+        v = np.asarray(values, float)
+        v = v[np.isfinite(v) & (v > 0)]
+        if v.size == 0:
+            return dict(type="log")
+        lo, hi = int(np.floor(np.log10(v.min()))), int(np.ceil(np.log10(v.max())))
+        if hi == lo:
+            hi += 1
+        vals = [10.0 ** k for k in range(lo, hi + 1)]
+        txt = [f"{x:,.0f}" if x >= 1 else f"{x:.{-int(np.floor(np.log10(x)))}f}" for x in vals]
+        return dict(type="log", tickvals=vals, ticktext=txt, range=[lo - 0.05, hi + 0.05], minor=dict(showgrid=False))
+
+    a = agg[(agg.rel_mean > 0) & (agg.role == "Sample")]
+    pts = nb[(nb[f"rel. {norm_gene}"] > 0) & (nb.role == "Sample")]
     fig = go.Figure(go.Bar(x=a.index, y=a.rel_mean, error_y=dict(type="data", array=a.rel_sd.fillna(0)),
-                           marker_color=[(GREEN if f == "GFP" else RED) if r == "Sample" else
-                                         ("#a8d5b5" if f == "GFP" else "#eeaab3") for f, r in zip(a.fluorophore, a.role)]))
-    pts = nb[nb[f"rel. {norm_gene}"] > 0]
+                           marker_color=[GREEN if f == "GFP" else RED for f in a.fluorophore]))
     fig.add_trace(go.Scatter(x=pts.group, y=pts[f"rel. {norm_gene}"], mode="markers",
                              marker=dict(color="black", size=6), showlegend=False))
+    lows = (a.rel_mean - a.rel_sd.fillna(0)).clip(lower=a.rel_mean.min() / 2 if len(a) else 1)
     fig.update_layout(title=f"Reporter signal relative to {norm_gene} ({norm_gene}-mNG for GFP, {norm_gene}-mSc for RFP)",
-                      yaxis_type="log", yaxis_title=f"{norm_gene} equivalents", height=440, showlegend=False,
+                      yaxis=decade_axis(np.r_[a.rel_mean.values, pts[f"rel. {norm_gene}"].values, lows.values,
+                                              (a.rel_mean + a.rel_sd.fillna(0)).values]),
+                      yaxis_title=f"{norm_gene} equivalents", height=440, showlegend=False,
                       margin=dict(l=10, r=10, t=50, b=10))
     st.plotly_chart(fig, width="stretch")
-    p = nb[nb["signal − bg"] > 0]
-    fig = px.scatter(p, x=f"rel. {norm_gene}", y="rCV", color="fluorophore", symbol="role", hover_name="tube", log_x=True,
-                     color_discrete_map={"GFP": GREEN, "RFP": RED}, symbol_map={"Sample": "circle", "Reference": "diamond-open"})
+    p = nb[(nb["signal − bg"] > 0) & (nb.role == "Sample") & (nb[f"rel. {norm_gene}"] > 0)]
+    fig = px.scatter(p, x=f"rel. {norm_gene}", y="rCV", color="fluorophore", hover_name="tube",
+                     color_discrete_map={"GFP": GREEN, "RFP": RED})
     fig.update_traces(marker_size=11)
     fig.update_layout(title="Noise vs intensity (reporter channel)", height=400, margin=dict(l=10, r=10, t=50, b=10),
-                      xaxis_title=f"{norm_gene} equivalents", yaxis_title="robust CV")
+                      xaxis=decade_axis(p[f"rel. {norm_gene}"].values), xaxis_title=f"{norm_gene} equivalents",
+                      yaxis_title="robust CV")
     st.plotly_chart(fig, width="stretch")
     st.caption("Robust CV = (P84 − P16) / 2 / median. The bg-corrected CV removes autofluorescence variance: "
                "√(σ²_sample − σ²_bg) / (μ_sample − μ_bg). Near background, noise values are not meaningful.")
