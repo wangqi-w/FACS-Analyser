@@ -86,7 +86,7 @@ if use_example and not uploads:
         files[p.name] = p.read_bytes()
 
 if not files:
-    st.title("Yeast Reporter FACS Analyser")
+    st.title("FACS Analyser")
     st.info("Upload one or more FCS files in the sidebar to start (background strains, reference ladder and samples from the same session).")
     st.markdown(
         """
