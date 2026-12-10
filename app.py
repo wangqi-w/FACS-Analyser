@@ -664,8 +664,14 @@ with tab_res:
         return promoter is None or promoter in str(gname).upper().replace(" ", "")
 
     a = agg[(agg.rel_mean > 0) & (agg.role == "Sample") & agg.index.map(keep_group)]
-    a = a.assign(_p=a.index.str.upper().str.contains("PTEF1").astype(int)).sort_values(["_p", "fluorophore", "rel_mean"],
-                                                                                         ascending=[True, True, False])
+    TYPE_ORDER = ["PSYN-GFP", "PTEF1-GFP", "PSYN-RFP", "PTEF1-RFP"]
+
+    def type_rank(gname):
+        g = str(gname).upper().replace(" ", "")
+        return next((i for i, t in enumerate(TYPE_ORDER) if t in g), len(TYPE_ORDER))
+
+    # order: pSyn-GFP, pTEF1-GFP, pSyn-RFP, pTEF1-RFP; within each type highest -> lowest
+    a = a.assign(_t=a.index.map(type_rank)).sort_values(["_t", "rel_mean"], ascending=[True, False])
     pts = nb[(nb[f"rel. {norm_gene}"] > 0) & (nb.role == "Sample") & nb.group.map(keep_group)]
     if a.empty:
         st.info(f"No samples match '{compare}'. Group names must contain 'pSyn' or 'pTEF1'.")
@@ -673,6 +679,7 @@ with tab_res:
                            marker_color=[GREEN if f == "GFP" else RED for f in a.fluorophore]))
     fig.add_trace(go.Scatter(x=pts.group, y=pts[f"rel. {norm_gene}"], mode="markers",
                              marker=dict(color="black", size=6), showlegend=False))
+    fig.update_xaxes(categoryorder="array", categoryarray=list(a.index))
     lows = (a.rel_mean - a.rel_sd.fillna(0)).clip(lower=a.rel_mean.min() / 2 if len(a) else 1)
     fig.update_layout(title=f"{compare}: reporter signal relative to {norm_gene} ({norm_gene}-mNG for GFP, {norm_gene}-mSc for RFP)",
                       yaxis=decade_axis(np.r_[a.rel_mean.values, pts[f"rel. {norm_gene}"].values, lows.values,
