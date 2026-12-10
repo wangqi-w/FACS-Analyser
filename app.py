@@ -1,5 +1,5 @@
 """
-FACS analyser (Streamlit)
+Yeast reporter FACS analyser (Streamlit)
 
 Run:  streamlit run app.py
 """
@@ -30,7 +30,7 @@ from facs_core import (
 )
 from report import diva_figure, fig_to_bytes, multi_pdf
 
-st.set_page_config(page_title="FACS Analyser", layout="wide")
+st.set_page_config(page_title="Yeast Reporter FACS Analyser", page_icon="🧫", layout="wide")
 
 GREEN = "#2a9d4b"
 RED = "#d1495b"
@@ -57,7 +57,15 @@ def asinh_ticks(cof, vmax=262144):
     return [asinh(v, cof) for v in vals], [f"{v:,}" if abs(v) < 1000 else f"{v/1000:g}k" for v in vals]
 
 
+CONSTRUCT_NAMES = {1: "pSyn-GFP", 2: "pTEF1-GFP", 3: "pSyn-RFP", 4: "pTEF1-RFP"}
+TUBE_RE = re.compile(r"^\s*G\s*(\d+)\s*[-_ ]?\s*#\s*(\d+)\s*-\s*(\d+)\s*$", re.IGNORECASE)
+
+
 def replicate_group(tube: str) -> str:
+    # "G<team> #<construct>-<replicate>" (case-insensitive; "G1-#2-1" also accepted)
+    m = TUBE_RE.match(tube)
+    if m and int(m.group(2)) in CONSTRUCT_NAMES:
+        return f"G{int(m.group(1))} {CONSTRUCT_NAMES[int(m.group(2))]}"
     t = tube.replace("-#", " #").strip()
     t = re.sub(r"[-_ ]\d+$", "", t) if re.search(r"#\s*\d+[-_ ]\d+$", t) else t
     return t
@@ -70,7 +78,7 @@ def fmt_int(n):
 # --------------------------------------------------------------------------------------
 # Sidebar: data input & settings
 # --------------------------------------------------------------------------------------
-st.sidebar.title("FACS Analyser")
+st.sidebar.title("🧫 FACS Analyser")
 st.sidebar.caption("S. cerevisiae synthetic reporter constructs, FACS Canto")
 
 uploads = st.sidebar.file_uploader("Upload .fcs files", type=["fcs"], accept_multiple_files=True)
@@ -86,7 +94,7 @@ if use_example and not uploads:
         files[p.name] = p.read_bytes()
 
 if not files:
-    st.title("FACS Analyser")
+    st.title("Yeast Reporter FACS Analyser")
     st.info("Upload one or more FCS files in the sidebar to start (background strains, reference ladder and samples from the same session).")
     st.markdown(
         """
@@ -201,7 +209,7 @@ if sheet_key not in st.session_state:
     )
 
 first_meta = next(iter(fcs.values())).meta
-st.title("FACS Analyser")
+st.title("Yeast Reporter FACS Analyser")
 st.caption(
     f"Experiment **{first_meta.get('EXPERIMENT NAME', '-')}** · date {first_meta.get('$DATE', '-')} · "
     f"cytometer {first_meta.get('$CYT', '-')} · {len(fcs)} files · green = `{ch_green}` · red = `{ch_red}`"
