@@ -26,7 +26,7 @@ To make it a public website, push this folder to GitHub and deploy it on Streaml
 - `app.py`: the web interface
 - `report.py`: FACSDiva-style report pages (matplotlib)
 - `facs_core.py`: FCS parser, gating and statistics (numpy/scipy only, can be used from scripts or notebooks)
-- `example_data/`: the 9 Dec 2026 session files
+- `example_data/`: the 9 Dec 2026 session files (constructs, mNG/mSc ladder, BY4741, YDK901-1)
 
 ## Using the core module in a script
 

@@ -309,15 +309,91 @@ def ladder_fit(s: pd.DataFrame, ch: str, ladder: dict) -> tuple[float, float] | 
     return slope, r2
 
 
+REF_GENES = ["PGK1", "ENO2", "CDC19", "SEM1", "MSN5", "PDR5", "SNQ2"]  # ladder, high -> low per localisation
+REF_LOCALISATION = {"PGK1": "cytoplasm", "ENO2": "cytoplasm", "CDC19": "cytoplasm", "SEM1": "nucleus",
+                    "MSN5": "nucleus", "PDR5": "plasma membrane", "SNQ2": "plasma membrane"}
+BG_STRAINS = ["BY4741", "YDK901"]
+
+
+def _norm(text: str) -> str:
+    return re.sub(r"[\s_\-]", "", text.upper())
+
+
 def guess_role(name: str) -> str:
-    n = name.upper()
-    if any(k in n for k in ("BY4741", "YDK901", "WT", "UNTAG", "BLANK", "BACKGROUND", "AUTOFL")):
+    n = _norm(name)
+    if any(k in n for k in BG_STRAINS) or any(k in n for k in ("UNTAG", "BLANK", "BACKGROUND", "AUTOFL")):
         return "Background"
-    if any(k in n for k in ("PGK1", "MSN5", "REF", "TDH3", "ADH1")):
+    if any(g in n for g in REF_GENES) or "REF" in n:
         return "Reference"
     if "MIX" in n:
         return "Exclude"
     return "Sample"
+
+
+def guess_fluor(text: str) -> str:
+    """GFP-type (mNeonGreen etc.) -> 'GFP'; RFP-type (mScarlet etc.) -> 'RFP'; else 'none'."""
+    n = _norm(text)
+    if re.search(r"MNG|NEONGREEN|GFP|MEGFP|SFGFP|CLOVER", n):
+        return "GFP"
+    if re.search(r"MSC|SCARLET|RFP|MCHERRY|TDTOMATO|MKATE|MRUBY", n):
+        return "RFP"
+    return "none"
+
+
+def ref_gene(text: str) -> str | None:
+    n = _norm(text)
+    for g in REF_GENES:
+        if g in n:
+            return g
+    return None
+
+
+def compensate(g: np.ndarray, r: np.ndarray, s_rg: float, s_gr: float):
+    """Two-colour spill-over compensation.
+    observed green = g + s_rg * r ;  observed red = r + s_gr * g"""
+    det = 1.0 - s_rg * s_gr
+    return (g - s_rg * r) / det, (r - s_gr * g) / det
+
+
+def estimate_spillover(stats: pd.DataFrame, fluor: dict, stat: str = "median"):
+    """Estimate spill-over coefficients from single-colour strains (ideally the ladder, all in one parent
+    strain). Least-squares slope of the other channel vs the reporter channel across all strains of one
+    colour: autofluorescence is a shared offset and drops out. Returns (s_rg, s_gr, info dict)."""
+    out, info = {}, {}
+    for src, own, other, key in (("RFP", "red", "green", "s_rg"), ("GFP", "green", "red", "s_gr")):
+        files = [f for f in stats.index if fluor.get(f) == src]
+        if len(files) < 2:
+            out[key], info[key] = 0.0, "fewer than 2 single-colour strains, so not estimated"
+            continue
+        x = stats.loc[files, f"{own}_{stat}"].astype(float).values
+        y = stats.loc[files, f"{other}_{stat}"].astype(float).values
+        vx = ((x - x.mean()) ** 2).sum()
+        coef = float(((x - x.mean()) * (y - y.mean())).sum() / vx) if vx > 0 else 0.0
+        out[key] = max(coef, 0.0)
+        info[key] = f"least-squares fit over {len(files)} {src} strains"
+    return out["s_rg"], out["s_gr"], info
+
+
+def trim_outliers(v: np.ndarray, k: float = 8.0) -> np.ndarray:
+    """Drop events further than k robust SD (1.4826 x MAD) from the median, e.g. carry-over cells
+    from a previous, bright tube that would otherwise inflate the background threshold."""
+    v = v[np.isfinite(v)]
+    if v.size < 50:
+        return v
+    med = np.median(v)
+    rsd = 1.4826 * np.median(np.abs(v - med))
+    if rsd <= 0:
+        return v
+    return v[np.abs(v - med) <= k * rsd]
+
+
+def pct_positive(v: np.ndarray, bg_events: np.ndarray, q: float = 99.0) -> tuple[float, float]:
+    """% of cells above the q-th percentile of the background distribution."""
+    if bg_events is None or len(bg_events) < 50 or len(v) == 0:
+        return np.nan, np.nan
+    bg_events = trim_outliers(bg_events)
+    thr = float(np.percentile(bg_events, q))
+    return 100.0 * float((v > thr).mean()), thr
 
 
 # --------------------------------------------------------------------------------------

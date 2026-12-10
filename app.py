@@ -18,13 +18,18 @@ import streamlit as st
 
 from facs_core import (
     GateParams,
-    analyse,
+    REF_LOCALISATION,
     auto_sscw_window,
+    compensate,
+    estimate_spillover,
+    guess_fluor,
+    pct_positive,
+    ref_gene,
+    robust_stats,
     gate,
     gate_sscw,
     guess_channel,
     guess_role,
-    ladder_fit,
     read_fcs,
     sample_summary,
 )
@@ -163,6 +168,10 @@ with st.sidebar.expander("Analysis", expanded=True):
                     help="The median is robust to outliers and recommended for intensity comparisons.")
     size_norm = st.checkbox("Normalise fluorescence to cell size (÷ FSC-A)", value=False,
                             help="Removes part of the extrinsic (cell-size) noise. Changes the noise metrics.")
+    pos_q = st.number_input("Positive-cell threshold: percentile of background", 90.0, 99.99, 99.0, 0.5,
+                            help="A cell is 'positive' if it is brighter than this percentile of the background strain.")
+    det_pct = st.number_input("Call 'detected' if % positive cells ≥", 1.0, 100.0, 10.0, 1.0,
+                              help="Background itself gives (100 − percentile) % positive cells by definition.")
     cof = st.number_input("Display: arcsinh cofactor", 10, 2000, 150, 10)
 
 gp = GateParams(fsc_a=ch_fsc_a, fsc_h=ch_fsc_h, ssc_a=ch_ssc_a, fsc_min=fsc_min, ssc_min=ssc_min,
@@ -198,15 +207,47 @@ summary = pd.DataFrame(
 # Session-state sample sheet
 # --------------------------------------------------------------------------------------
 sheet_key = "sheet_" + hashlib.md5("|".join(sorted(fcs)).encode()).hexdigest()
+MIN_TUBE_EVENTS = 1000  # tubes below this were aborted / empty; excluded by default
+
+
+def default_sheet():
+    names = list(fcs)
+    tubes = {n: fcs[n].tube for n in names}
+    role = {}
+    for n in names:
+        role[n] = guess_role(tubes[n] + " " + n)
+        if len(fcs[n].data) < MIN_TUBE_EVENTS and role[n] != "Background":
+            role[n] = "Exclude"
+    group, fl = {}, {}
+    for n in names:
+        gene = ref_gene(tubes[n])
+        f = "none" if role[n] == "Background" else guess_fluor(tubes[n] + " " + replicate_group(tubes[n]))
+        fl[n] = f
+        if gene and role[n] in ("Reference", "Exclude"):
+            group[n] = f"{gene}-{'mNG' if f == 'GFP' else 'mSc' if f == 'RFP' else '?'}"
+        elif role[n] == "Background":
+            m = re.search(r"(BY4741|YDK901)", tubes[n].upper().replace(" ", ""))
+            group[n] = m.group(1) if m else replicate_group(tubes[n])
+        else:
+            group[n] = replicate_group(tubes[n])
+    # parental strain: ladder strains -> BY4741, constructs -> YDK901 (if those files are present)
+    bg_by = next((tubes[n] for n in names if role[n] == "Background" and "BY4741" in tubes[n].upper()), None)
+    bg_ydk = next((tubes[n] for n in names if role[n] == "Background" and "YDK901" in tubes[n].upper()), None)
+    bgcol = []
+    for n in names:
+        if role[n] == "Reference" and bg_by:
+            bgcol.append(bg_by)
+        elif role[n] == "Sample" and bg_ydk:
+            bgcol.append(bg_ydk)
+        else:
+            bgcol.append("auto")
+    return pd.DataFrame({"file": names, "tube": [tubes[n] for n in names], "events": [len(fcs[n].data) for n in names],
+                         "role": [role[n] for n in names], "group": [group[n] for n in names],
+                         "fluorophore": [fl[n] for n in names], "background": bgcol})
+
+
 if sheet_key not in st.session_state:
-    st.session_state[sheet_key] = pd.DataFrame(
-        {
-            "file": list(fcs),
-            "tube": [fcs[n].tube for n in fcs],
-            "role": [guess_role(fcs[n].tube + " " + n) for n in fcs],
-            "group": [replicate_group(fcs[n].tube) for n in fcs],
-        }
-    )
+    st.session_state[sheet_key] = default_sheet()
 
 first_meta = next(iter(fcs.values())).meta
 st.title("Yeast Reporter FACS Analyser")
@@ -226,17 +267,23 @@ with tab_sheet:
     st.subheader("Sample sheet")
     st.write(
         "Assign each file a **role**. *Background* = untagged strains (BY4741, YDK901); *Reference* = "
-        "strains of known intensity (ladder); *Sample* = your constructs. Files in the same **group** are "
-        "averaged as biological replicates."
+        "ladder strains (PGK1, ENO2, CDC19, SEM1, MSN5, PDR5, SNQ2 tagged with mNG or mSc); *Sample* = your constructs. "
+        "Files in the same **group** are averaged as biological replicates. **Fluorophore** decides which channel is the "
+        "reporter channel (GFP/mNG → green, RFP/mSc → red). **Background** chooses the untagged strain subtracted from "
+        "this sample. By default the ladder strains use **BY4741** and the constructs use **YDK901** (their parents: "
+        "the autofluorescence of each group matches that strain). *auto* averages all Background files, or uses a "
+        f"stand-in if none were measured. Tubes with fewer than {MIN_TUBE_EVENTS:,} events (aborted runs) start as *Exclude*."
     )
     sheet = st.data_editor(
         st.session_state[sheet_key],
         key=sheet_key + "_editor",
         hide_index=True,
         width="stretch",
-        disabled=["file", "tube"],
+        disabled=["file", "tube", "events"],
         column_config={
             "role": st.column_config.SelectboxColumn(options=["Background", "Reference", "Sample", "Exclude"], required=True),
+            "fluorophore": st.column_config.SelectboxColumn(options=["GFP", "RFP", "none"], required=True),
+            "background": st.column_config.SelectboxColumn(options=["auto"] + [fcs[n].tube for n in fcs], required=True),
         },
     )
     sheet = sheet.set_index("file")
@@ -245,6 +292,8 @@ with tab_sheet:
 # keep roles etc. for downstream tabs
 roles = sheet["role"].to_dict()
 groups = sheet["group"].to_dict()
+fluor = sheet["fluorophore"].to_dict()
+bg_choice_sheet = sheet["background"].to_dict()
 active = [f for f in fcs if roles.get(f) != "Exclude"]
 
 
@@ -388,108 +437,239 @@ with tab_fl:
 # Tab 4: results
 # --------------------------------------------------------------------------------------
 with tab_res:
-    st.subheader("Background subtraction & reference ladder")
+    STATF = {"median": np.median, "mean": np.mean,
+             "geo_mean": lambda v: float(np.exp(np.log(v[v > 0]).mean())) if (v > 0).any() else np.nan}[stat]
+    tube2file = {sheet.loc[f, "tube"]: f for f in sheet.index}
     bg_files = [f for f in active if roles[f] == "Background"]
-    ref_files = [f for f in active if roles[f] == "Reference"]
 
-    c1, c2 = st.columns(2)
-    with c1:
-        st.markdown("**Background (autofluorescence)**")
-        bg_green = st.multiselect("Green-channel background strains", active, default=bg_files, format_func=label)
-        bg_red = st.multiselect("Red-channel background strains", active, default=bg_files, format_func=label)
-        if not bg_green or not bg_red:
-            st.warning("No background selected for at least one channel, so raw signals are used. Measure BY4741/YDK901 in the same session.")
-    with c2:
-        st.markdown("**Reference for relative intensity (= 1.0)**")
+    # ---------- gated (optionally size-normalised) arrays
+    def gated_arrays(n):
+        d = fcs[n].data.loc[gates[n].singlet_mask]
+        g, r = d[ch_green].values.astype(float), d[ch_red].values.astype(float)
+        if size_norm:
+            fs = d[ch_fsc_a].values
+            g, r = g / fs * np.median(fs), r / fs * np.median(fs)
+        return g, r
 
-        def default_ref(colour):
-            pref = [f for f in ref_files if ("MNG" if colour == "green" else "MSC") in f.upper() and "PGK1" in f.upper()]
-            pref = pref or [f for f in ref_files if ("MNG" if colour == "green" else "MSC") in f.upper()]
-            pref = pref or ref_files
-            return pref[0] if pref else None
+    raw = {n: gated_arrays(n) for n in active}
+    raw_stats = pd.DataFrame({n: {f"green_{stat}": STATF(raw[n][0]), f"red_{stat}": STATF(raw[n][1])} for n in active}).T
 
-        opts = [None] + active
-        rg = default_ref("green")
-        rr = default_ref("red")
-        ref_green = st.selectbox("Green reference", opts, index=opts.index(rg) if rg in opts else 0,
-                                 format_func=lambda f: "(none)" if f is None else label(f))
-        ref_red = st.selectbox("Red reference", opts, index=opts.index(rr) if rr in opts else 0,
-                               format_func=lambda f: "(none)" if f is None else label(f))
+    # ---------- 1. spill-over
+    st.subheader("1 · Spill-over compensation")
+    ref_set = [f for f in active if roles[f] == "Reference"]
+    sp_src = raw_stats.loc[ref_set] if len(ref_set) >= 4 else raw_stats
+    est_rg, est_gr, sp_info = estimate_spillover(sp_src, fluor, stat)
+    c1, c2, c3 = st.columns([1, 1, 2])
+    use_comp = c1.checkbox("Compensate spill-over", value=True)
+    s_rg = c1.number_input("red → green (mSc into 530/30)", 0.0, 0.5, float(round(est_rg, 5)), 0.0005, format="%.5f",
+                           disabled=not use_comp)
+    s_gr = c2.number_input("green → red (mNG into 610/20)", 0.0, 0.5, float(round(est_gr, 5)), 0.0005, format="%.5f",
+                           disabled=not use_comp)
+    with c3:
+        for k, nm in (("s_rg", "red → green"), ("s_gr", "green → red")):
+            v = sp_info[k]
+            st.caption(f"{nm}: {v}" + (" (reference ladder)" if len(ref_set) >= 4 else ""))
+        st.caption("The coefficient is the extra signal in the other channel per unit of signal in the reporter channel "
+                   "(slope across single-colour strains of one parent strain, so autofluorescence cancels out).")
+    comp = {n: (compensate(*raw[n], s_rg, s_gr) if use_comp else raw[n]) for n in active}
 
-    res = analyse(summary, roles, {"green": bg_green, "red": bg_red}, {"green": ref_green, "red": ref_red}, stat=stat)
-    res["group"] = res.index.map(groups)
+    # ---------- 2. background
+    st.subheader("2 · Background (autofluorescence) subtraction")
 
-    with st.expander("Optional: calibrate with known ladder intensities", expanded=False):
-        st.write("Enter known intensities (e.g. molecules per cell, or published relative abundance) for reference strains. "
-                 "A line through the origin converts background-subtracted signal into these units.")
-        lad_df = pd.DataFrame({"file": ref_files, "tube": [label(f) for f in ref_files],
-                               "known green": [np.nan] * len(ref_files), "known red": [np.nan] * len(ref_files)})
-        lad_df = st.data_editor(lad_df, hide_index=True, disabled=["file", "tube"], key="ladder", width="stretch")
-        for ch, colname in (("green", "known green"), ("red", "known red")):
-            lad = {r.file: r[colname] for _, r in lad_df.iterrows() if pd.notna(r[colname])}
-            fit = ladder_fit(res, ch, lad) if lad else None
-            if fit:
-                res[f"{ch}_ladder_units"] = res[f"{ch}_bgsub"] * fit[0]
-                st.caption(f"{ch}: 1 a.u. = {fit[0]:.4g} ladder units" + (f" (R² = {fit[1]:.3f})" if np.isfinite(fit[1]) else ""))
+    def bg_sources(n, ci):
+        """files used as background for sample n in channel ci (0 green, 1 red), label, is_proxy"""
+        choice = bg_choice_sheet.get(n, "auto")
+        if choice != "auto" and tube2file.get(choice) in comp:
+            return [tube2file[choice]], choice, False
+        if bg_files:
+            return bg_files, " + ".join(label(b) for b in bg_files), False
+        # stand-in: strains of the same role that do NOT carry the fluorophore of this channel
+        lacking = "GFP" if ci == 0 else "RFP"
+        other = "RFP" if ci == 0 else "GFP"
+        pool = [f for f in active if fluor.get(f) == other and roles[f] == roles[n] and groups[f] != groups[n]]
+        pool = pool or [f for f in active if fluor.get(f) == other and groups[f] != groups[n]]
+        if not pool:
+            return [], "none", True
+        return pool, "stand-in: " + ", ".join(sorted({groups[p] for p in pool})), True
 
-    # ---- per-file table
-    st.subheader("Per-sample results")
-    show = res[res.role != "Exclude"]
-    cols = ["tube", "role", "group", "singlets",
-            f"green_{stat}", "green_bgsub", "green_rel_ref", "green_cv", "green_rcv", "green_cv_corrected",
-            f"red_{stat}", "red_bgsub", "red_rel_ref", "red_cv", "red_rcv", "red_cv_corrected"]
-    cols += [c for c in res.columns if c.endswith("ladder_units")]
-    nice = {f"green_{stat}": f"green {stat}", "green_bgsub": "green − bg", "green_rel_ref": "green rel. ref",
-            "green_cv": "green CV", "green_rcv": "green rCV", "green_cv_corrected": "green CV (bg-corr.)",
-            f"red_{stat}": f"red {stat}", "red_bgsub": "red − bg", "red_rel_ref": "red rel. ref",
-            "red_cv": "red CV", "red_rcv": "red rCV", "red_cv_corrected": "red CV (bg-corr.)"}
-    st.dataframe(show[cols].rename(columns=nice).round(3), width="stretch", hide_index=True)
+    if bg_files:
+        st.success("Background strains: " + ", ".join(label(b) for b in bg_files) +
+                   ". Set a specific strain per sample in the **background** column of tab 1 "
+                   "(e.g. YDK901 for constructs and BY4741 for the ladder, if those are the parents).")
+    else:
+        st.warning("No untagged background strain (BY4741 / YDK901) among the files. A **stand-in background** is used "
+                   "instead: for the green channel, strains of the same type that carry only RFP; for the red channel, "
+                   "strains that carry only GFP. After compensation these strains contain only autofluorescence in that "
+                   "channel. Upload BY4741 / YDK901 from the same session for a proper subtraction.")
 
-    # ---- replicate aggregation
-    st.subheader("Replicate means (by group)")
-    num = ["green_bgsub", "green_rel_ref", "green_rcv", "green_cv_corrected", "red_bgsub", "red_rel_ref", "red_rcv", "red_cv_corrected"]
-    agg = show.groupby("group").agg(
-        role=("role", "first"), n=("tube", "count"),
-        **{f"{c}_mean": (c, "mean") for c in num}, **{f"{c}_sd": (c, "std") for c in num})
-    order = agg.sort_values(["role", "green_bgsub_mean"], ascending=[True, False]).index
-    agg = agg.loc[order]
-    st.dataframe(agg.round(3), width="stretch")
+    rows = []
+    for n in active:
+        rr = dict(file=n, tube=label(n), role=roles[n], group=groups[n], fluorophore=fluor.get(n, "none"),
+                  ref_gene=ref_gene(label(n)) if roles[n] == "Reference" else None,
+                  singlets=int(gates[n].n_singlets))
+        for ci, ch in enumerate(("green", "red")):
+            v = comp[n][ci]
+            stt = robust_stats(v)
+            rr[f"{ch}_value"] = STATF(v)
+            rr[f"{ch}_rcv"], rr[f"{ch}_cv"] = stt["rcv"], stt["cv"]
+            if roles[n] == "Background":
+                rr[f"{ch}_bg"], rr[f"{ch}_bgsub"], rr[f"{ch}_pos"], rr[f"{ch}_cv_corr"] = np.nan, np.nan, np.nan, np.nan
+                rr["background"], rr["stand_in_bg"] = "-", False
+                continue
+            srcs, bglabel, proxy = bg_sources(n, ci)
+            if srcs:
+                bgv = float(np.mean([STATF(comp[b][ci]) for b in srcs]))
+                bgmean = float(np.mean([comp[b][ci].mean() for b in srcs]))
+                bgsd = float(np.mean([comp[b][ci].std(ddof=1) for b in srcs]))
+                pooled = np.concatenate([comp[b][ci] for b in srcs])
+                pos, _thr = pct_positive(v, pooled, pos_q)
+            else:
+                bgv = bgmean = bgsd = 0.0
+                pos = np.nan
+            rr[f"{ch}_bg"] = bgv
+            rr[f"{ch}_bgsub"] = rr[f"{ch}_value"] - bgv
+            rr[f"{ch}_pos"] = pos
+            msub = v.mean() - bgmean
+            rr[f"{ch}_cv_corr"] = np.sqrt(max(v.var(ddof=1) - bgsd ** 2, 0)) / msub if msub > 0 else np.nan
+            rr[f"{ch}_bglabel"] = bglabel
+            rr["stand_in_bg"] = rr.get("stand_in_bg", False) or proxy
+        rows.append(rr)
+    res = pd.DataFrame(rows).set_index("file")
 
-    # ---- plots
+    # ---------- 3. reference ladder (colour-matched)
+    st.subheader("3 · Reference ladder (colour-matched)")
+    refs = res[res.role == "Reference"]
+    genes_present = [g for g in ["PGK1", "ENO2", "CDC19", "SEM1", "MSN5", "PDR5", "SNQ2"] if g in set(refs.ref_gene)]
+    c1, c2 = st.columns([1, 2])
+    norm_gene = c1.selectbox("Normalise to", genes_present or ["(no reference)"],
+                             help="GFP samples are divided by <gene>-mNG and RFP samples by <gene>-mSc. "
+                                  "Both colours are then expressed in the same unit: '<gene> equivalents'.")
+    ref_sig = {}
+    for colour, ch in (("GFP", "green"), ("RFP", "red")):
+        m = refs[(refs.ref_gene == norm_gene) & (refs.fluorophore == colour)]
+        ref_sig[colour] = float(m[f"{ch}_bgsub"].mean()) if len(m) else np.nan
+    c2.caption(f"{norm_gene}-mNG (green − bg) = {ref_sig['GFP']:,.0f} a.u. · {norm_gene}-mSc (red − bg) = "
+               f"{ref_sig['RFP']:,.0f} a.u. The two references differ because mNG and mScarlet-I are different "
+               "proteins measured with different lasers, filters and detector voltages, so green and red a.u. cannot be "
+               "compared directly. Each colour must be normalised to its own reference.")
+
+    def own(r, what):
+        return r[f"green_{what}"] if r.fluorophore == "GFP" else r[f"red_{what}"] if r.fluorophore == "RFP" else np.nan
+
+    def other(r, what):
+        return r[f"red_{what}"] if r.fluorophore == "GFP" else r[f"green_{what}"] if r.fluorophore == "RFP" else np.nan
+
+    nb = res[res.role != "Background"].copy()
+    nb["reporter channel"] = nb.fluorophore.map({"GFP": "green", "RFP": "red"}).fillna("-")
+    nb["signal − bg"] = nb.apply(lambda r: own(r, "bgsub"), axis=1)
+    nb["background used"] = nb.apply(lambda r: r.get("green_bglabel") if r.fluorophore == "GFP" else r.get("red_bglabel"), axis=1)
+    nb[f"rel. {norm_gene}"] = nb.apply(lambda r: r["signal − bg"] / ref_sig.get(r.fluorophore, np.nan)
+                                       if ref_sig.get(r.fluorophore, 0) and ref_sig.get(r.fluorophore) > 0 else np.nan, axis=1)
+    nb["% positive"] = nb.apply(lambda r: own(r, "pos"), axis=1)
+    nb["rCV"] = nb.apply(lambda r: own(r, "rcv"), axis=1)
+    nb["CV (bg-corr.)"] = nb.apply(lambda r: own(r, "cv_corr"), axis=1)
+    nb["detected"] = np.where(nb["% positive"] >= det_pct, "yes", np.where(nb["% positive"].isna(), "?", "no"))
+    nb["cross channel"] = nb.fluorophore.map({"GFP": "red", "RFP": "green"}).fillna("-")
+    nb["cross − bg"] = nb.apply(lambda r: other(r, "bgsub"), axis=1)
+    nb["cross % positive"] = nb.apply(lambda r: other(r, "pos"), axis=1)
+    minor = 3 * (100 - pos_q)
+    cross_frac = nb["cross − bg"] / nb["signal − bg"].where(nb["signal − bg"] > 0)
+    nb["cross / reporter"] = cross_frac
+    nb["cross signal"] = np.select(
+        [nb["cross % positive"].isna(),
+         (nb["cross % positive"] >= det_pct) & (cross_frac.abs() < 0.01),
+         nb["cross % positive"] >= det_pct,
+         nb["cross % positive"] >= minor],
+        ["?", "✅ residual spill-over only (< 1 % of reporter)", "⚠️ detected",
+         "⚠️ small subpopulation (carry-over / contamination?)"], "✅ none")
+
+    lad = nb[nb.role == "Reference"].copy()
+    if len(lad):
+        lad["localisation"] = lad.ref_gene.map(REF_LOCALISATION)
+        lad["_o"] = lad.ref_gene.map({g: i for i, g in enumerate(["PGK1", "ENO2", "CDC19", "SEM1", "MSN5", "PDR5", "SNQ2"])})
+        lad = lad.sort_values(["_o", "fluorophore"])
+        st.dataframe(lad[["tube", "ref_gene", "localisation", "fluorophore", "signal − bg", f"rel. {norm_gene}",
+                          "% positive", "rCV"]].round(4), hide_index=True, width="stretch")
+        pv = lad.groupby(["ref_gene", "fluorophore"])["signal − bg"].mean().unstack()
+        if {"GFP", "RFP"} <= set(pv.columns):
+            pv = pv.dropna()
+            pv = pv[(pv.GFP > 0) & (pv.RFP > 0)]
+            if len(pv):
+                pv["loc"] = pv.index.map(REF_LOCALISATION)
+                fig = px.scatter(pv.reset_index(), x="GFP", y="RFP", text="ref_gene", color="loc", log_x=True, log_y=True,
+                                 labels={"GFP": "mNG: green − bg (a.u.)", "RFP": "mSc: red − bg (a.u.)", "loc": ""})
+                fig.update_traces(textposition="top center", marker_size=11)
+                if len(pv) >= 2:
+                    k = float(np.exp(np.mean(np.log(pv.RFP / pv.GFP))))
+                    xs = np.array([pv.GFP.min() / 2, pv.GFP.max() * 2])
+                    fig.add_trace(go.Scatter(x=xs, y=k * xs, mode="lines", line=dict(dash="dash", color="grey"),
+                                             name=f"mSc = {k:.2f} × mNG"))
+                fig.update_layout(title="Ladder check: the same gene tagged with mNG vs mSc", height=420,
+                                  margin=dict(l=10, r=10, t=50, b=10))
+                st.plotly_chart(fig, width="stretch")
+                st.caption("Each gene should lie on one line: the protein amount is the same and only the reporter "
+                           "brightness differs. The slope converts green a.u. to red a.u. A gene off the line "
+                           "points to a measurement or strain problem.")
+
+    # ---------- 4. results
+    st.subheader("4 · Constructs: reporter-channel signal")
+    smp = nb[nb.role == "Sample"]
+    show_cols = ["tube", "group", "fluorophore", "reporter channel", "background used", "signal − bg",
+                 f"rel. {norm_gene}", "% positive", "detected", "rCV", "CV (bg-corr.)", "singlets"]
+    st.dataframe(smp[show_cols].round(4), hide_index=True, width="stretch",
+                 column_config={"% positive": st.column_config.NumberColumn(format="%.1f"),
+                                "signal − bg": st.column_config.NumberColumn(format="%.1f")})
+    st.caption(f"% positive = cells brighter than the {pos_q:g}th percentile of the background. "
+               f"Background alone gives {100 - pos_q:g} %. 'detected' = % positive ≥ {det_pct:g} %.")
+
+    st.markdown("##### Cross-channel check (should be empty)")
+    st.caption(f"A small subpopulation (≥ {3*(100-pos_q):g} % but < {det_pct:g} % positive) usually means cells carried over "
+               "from the previous tube, or a contaminated culture. Check the green-vs-red plot in tab 3. Background "
+               "thresholds ignore such outlier cells (> 8 robust SD from the median).")
+    st.dataframe(nb[["tube", "group", "fluorophore", "cross channel", "cross − bg", "cross / reporter", "cross % positive", "cross signal"]].round(4),
+                 hide_index=True, width="stretch",
+                 column_config={"cross % positive": st.column_config.NumberColumn(format="%.1f")})
+
+    # ---------- replicate means
+    st.subheader("5 · Replicate means (by group)")
+    agg = nb.groupby("group").agg(
+        role=("role", "first"), fluorophore=("fluorophore", "first"), n=("tube", "count"),
+        signal_mean=("signal − bg", "mean"), signal_sd=("signal − bg", "std"),
+        rel_mean=(f"rel. {norm_gene}", "mean"), rel_sd=(f"rel. {norm_gene}", "std"),
+        pos_mean=("% positive", "mean"), rcv_mean=("rCV", "mean"), rcv_sd=("rCV", "std"),
+        cv_corr_mean=("CV (bg-corr.)", "mean"))
+    agg = agg.sort_values(["role", "fluorophore", "rel_mean"], ascending=[False, True, False])
+    st.dataframe(agg.round(4).rename(columns={"rel_mean": f"rel. {norm_gene} mean", "rel_sd": f"rel. {norm_gene} SD",
+                                              "pos_mean": "% positive mean"}), width="stretch")
+
+    # ---------- plots
     st.subheader("Brightness and noise")
-    metric_mode = st.radio("Intensity axis", ["relative to reference", "background-subtracted a.u."], horizontal=True)
-    key = "rel_ref" if metric_mode.startswith("relative") else "bgsub"
-    c1, c2 = st.columns(2)
-    for col, ch, colr in ((c1, "green", GREEN), (c2, "red", RED)):
-        a = agg[[f"{ch}_{key}_mean", f"{ch}_{key}_sd", "role"]].dropna(subset=[f"{ch}_{key}_mean"])
-        a = a[a.role != "Background"]
-        fig = go.Figure(go.Bar(x=a.index, y=a[f"{ch}_{key}_mean"],
-                               error_y=dict(type="data", array=a[f"{ch}_{key}_sd"].fillna(0)),
-                               marker_color=[colr if r == "Sample" else GREY for r in a.role]))
-        pts = show[show.role != "Background"]
-        fig.add_trace(go.Scatter(x=pts.group, y=pts[f"{ch}_{key}"], mode="markers", marker=dict(color="black", size=6),
-                                 name="replicate", showlegend=False))
-        fig.update_layout(title=f"{ch.capitalize()} intensity ({metric_mode})", height=420, yaxis_type="log",
-                          margin=dict(l=10, r=10, t=50, b=10))
-        col.plotly_chart(fig, width="stretch")
+    a = agg[agg.rel_mean > 0]
+    fig = go.Figure(go.Bar(x=a.index, y=a.rel_mean, error_y=dict(type="data", array=a.rel_sd.fillna(0)),
+                           marker_color=[(GREEN if f == "GFP" else RED) if r == "Sample" else
+                                         ("#a8d5b5" if f == "GFP" else "#eeaab3") for f, r in zip(a.fluorophore, a.role)]))
+    pts = nb[nb[f"rel. {norm_gene}"] > 0]
+    fig.add_trace(go.Scatter(x=pts.group, y=pts[f"rel. {norm_gene}"], mode="markers",
+                             marker=dict(color="black", size=6), showlegend=False))
+    fig.update_layout(title=f"Reporter signal relative to {norm_gene} ({norm_gene}-mNG for GFP, {norm_gene}-mSc for RFP)",
+                      yaxis_type="log", yaxis_title=f"{norm_gene} equivalents", height=440, showlegend=False,
+                      margin=dict(l=10, r=10, t=50, b=10))
+    st.plotly_chart(fig, width="stretch")
+    p = nb[nb["signal − bg"] > 0]
+    fig = px.scatter(p, x=f"rel. {norm_gene}", y="rCV", color="fluorophore", symbol="role", hover_name="tube", log_x=True,
+                     color_discrete_map={"GFP": GREEN, "RFP": RED}, symbol_map={"Sample": "circle", "Reference": "diamond-open"})
+    fig.update_traces(marker_size=11)
+    fig.update_layout(title="Noise vs intensity (reporter channel)", height=400, margin=dict(l=10, r=10, t=50, b=10),
+                      xaxis_title=f"{norm_gene} equivalents", yaxis_title="robust CV")
+    st.plotly_chart(fig, width="stretch")
+    st.caption("Robust CV = (P84 − P16) / 2 / median. The bg-corrected CV removes autofluorescence variance: "
+               "√(σ²_sample − σ²_bg) / (μ_sample − μ_bg). Near background, noise values are not meaningful.")
 
-    c1, c2 = st.columns(2)
-    for col, ch, colr in ((c1, "green", GREEN), (c2, "red", RED)):
-        p = show[show.role != "Background"].copy()
-        p = p[p[f"{ch}_bgsub"] > 0]
-        fig = px.scatter(p, x=f"{ch}_bgsub", y=f"{ch}_rcv", color="role", hover_name="tube", log_x=True,
-                         color_discrete_map={"Sample": colr, "Reference": GREY})
-        fig.update_traces(marker_size=10)
-        fig.update_layout(title=f"{ch.capitalize()}: noise vs intensity", height=380,
-                          xaxis_title="background-subtracted intensity (a.u.)", yaxis_title="robust CV",
-                          margin=dict(l=10, r=10, t=50, b=10))
-        col.plotly_chart(fig, width="stretch")
-    st.caption("Robust CV = (84th − 16th percentile) / 2 / median, which is less sensitive to outliers than the CV. "
-               "The bg-corrected CV removes autofluorescence variance: √(σ²_sample − σ²_bg) / (μ_sample − μ_bg).")
-
-    # ---- downloads
+    # ---------- export
     st.subheader("Export")
-    out = res.copy()
+    out = nb.copy()
+    out["normalised to"] = norm_gene
+    out["spillover red->green"], out["spillover green->red"] = (s_rg, s_gr) if use_comp else (0.0, 0.0)
     if strategy.startswith("SSC-W"):
         out["gating"] = [f"{gate_name}: {ch_ssc_w} {windows[f][0]:.0f}-{windows[f][1]:.0f}" for f in out.index]
     else:
@@ -564,10 +744,16 @@ with tab_help:
 * **Alternative strategy, gate 2 (singlets):** doublets have a lower FSC-H / FSC-A ratio. Events within ± *k* robust SD
   (1.4826 × MAD) of the median ratio are kept.
 * **Channels:** green = `{ch_green}` (488 nm, 530/30), red = `{ch_red}` (561 nm, 610/20). Canto float data are linear.
-* **Background subtraction:** the chosen statistic (default median) of the untagged strain(s) (BY4741, YDK901) is
-  subtracted per channel. Several background strains are averaged.
-* **Relative intensity:** background-subtracted signal ÷ background-subtracted signal of the reference strain.
-  Optionally, calibrate against a ladder of known intensities (least-squares line through the origin).
+* **Spill-over compensation:** mScarlet-I gives a small signal in the green channel (and mNG in the red channel).
+  The coefficients come from the brightest minus the dimmest single-colour strain and are removed cell by cell.
+* **Background subtraction:** per sample, the chosen statistic (default median) of its untagged parent strain
+  (BY4741 or YDK901; set it in the *background* column) is subtracted in each channel. Without an untagged strain, a stand-in is used:
+  strains carrying only the other fluorophore, which after compensation contain only autofluorescence in that channel.
+* **Detection:** % of cells above the chosen percentile of the background distribution. The opposite channel of a
+  single-colour construct should stay at background level ("cross-channel check").
+* **Relative intensity:** GFP samples ÷ <gene>-mNG and RFP samples ÷ <gene>-mSc (both background-subtracted). Green
+  and red arbitrary units are not comparable (different protein, laser, filter and PMT voltage), but the same gene tagged with
+  either colour gives the same protein abundance. Both colours are therefore expressed as "<gene> equivalents".
 * **Noise:** CV = σ/μ; robust CV = (P84 − P16)/2/median; autofluorescence-corrected CV removes background variance.
   Size normalisation (÷ FSC-A) reduces extrinsic noise from cell-size differences.
 
