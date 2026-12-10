@@ -201,7 +201,7 @@ if sheet_key not in st.session_state:
     )
 
 first_meta = next(iter(fcs.values())).meta
-st.title("Yeast Reporter FACS Analyser")
+st.title("FACS Analyser")
 st.caption(
     f"Experiment **{first_meta.get('EXPERIMENT NAME', '-')}** · date {first_meta.get('$DATE', '-')} · "
     f"cytometer {first_meta.get('$CYT', '-')} · {len(fcs)} files · green = `{ch_green}` · red = `{ch_red}`"
