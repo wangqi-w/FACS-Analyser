@@ -70,7 +70,7 @@ def fmt_int(n):
 # --------------------------------------------------------------------------------------
 # Sidebar: data input & settings
 # --------------------------------------------------------------------------------------
-st.sidebar.title("🧫 FACS Analyser")
+st.sidebar.title("FACS Analyser")
 st.sidebar.caption("S. cerevisiae synthetic reporter constructs, FACS Canto")
 
 uploads = st.sidebar.file_uploader("Upload .fcs files", type=["fcs"], accept_multiple_files=True)
