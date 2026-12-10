@@ -318,3 +318,32 @@ def guess_role(name: str) -> str:
     if "MIX" in n:
         return "Exclude"
     return "Sample"
+
+
+# --------------------------------------------------------------------------------------
+# SSC-W window gate (FACSDiva-style "P1" on the SSC-W count histogram)
+# --------------------------------------------------------------------------------------
+def auto_sscw_window(w: np.ndarray, height_frac: float = 0.25, vmax: float = 262144.0) -> tuple[float, float]:
+    """Find the main (single-cell) SSC-W peak and return the window where the smoothed
+    histogram stays above `height_frac` x peak height."""
+    w = w[np.isfinite(w) & (w > 0) & (w < vmax)]
+    if w.size < 50:
+        return 0.0, vmax
+    h, e = np.histogram(w, bins=512, range=(0, vmax))
+    hs = ndimage.gaussian_filter1d(h.astype(float), 2)
+    c = (e[:-1] + e[1:]) / 2
+    pk = int(np.argmax(hs))
+    thr = hs[pk] * height_frac
+    lo = pk
+    while lo > 0 and hs[lo - 1] >= thr and hs[lo - 1] <= hs[lo]:
+        lo -= 1
+    hi = pk
+    while hi < len(hs) - 1 and hs[hi + 1] >= thr and hs[hi + 1] <= hs[hi]:
+        hi += 1
+    return float(c[lo]), float(c[hi])
+
+
+def gate_sscw(df: pd.DataFrame, ssc_w: str, lo: float, hi: float) -> GateResult:
+    w = df[ssc_w].values
+    m = (w >= lo) & (w <= hi)
+    return GateResult(len(df), m.copy(), m, ratio_lo=lo, ratio_hi=hi)

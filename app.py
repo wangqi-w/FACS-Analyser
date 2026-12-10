@@ -19,13 +19,16 @@ import streamlit as st
 from facs_core import (
     GateParams,
     analyse,
+    auto_sscw_window,
     gate,
+    gate_sscw,
     guess_channel,
     guess_role,
     ladder_fit,
     read_fcs,
     sample_summary,
 )
+from report import diva_figure, fig_to_bytes, multi_pdf
 
 st.set_page_config(page_title="Yeast Reporter FACS Analyser", page_icon="🧫", layout="wide")
 
@@ -33,8 +36,6 @@ GREEN = "#2a9d4b"
 RED = "#d1495b"
 GREY = "#9aa0a6"
 EXAMPLE_DIR = Path(__file__).parent / "example_data"
-MIN_EVENTS = 10_000
-OD_RANGE = (0.3, 0.8)
 
 
 # --------------------------------------------------------------------------------------
@@ -91,12 +92,12 @@ if not files:
         """
 **What this app does**
 1. Reads FCS 2.0/3.0/3.1 files (e.g. BD FACS Canto exports)
-2. Gates intact cells on FSC-A / SSC-A and excludes doublets on FSC-H / FSC-A
+2. Gates single cells on the SSC-W count histogram (FACSDiva-style P1), or on FSC-A/SSC-A plus FSC-H/FSC-A
 3. Reports green (488 nm → 530/30) and red (561 nm → 610/20) fluorescence per sample
 4. Subtracts autofluorescence from untagged background strains (BY4741, YDK901)
 5. Expresses signals relative to the reference strains (e.g. PGK1-/MSN5-tagged ladder)
 6. Quantifies cell-to-cell noise (CV, robust CV, autofluorescence-corrected CV)
-7. Checks the protocol: ≥ 10,000 gated events, OD600 0.3–0.8, same medium and growth phase
+7. Exports FACSDiva-style report pages (PNG / PDF) for every sample
 """
     )
     st.stop()
@@ -123,16 +124,31 @@ with st.sidebar.expander("Channels", expanded=False):
     ch_fsc_a = pick("FSC-A (size)", "fsc_a")
     ch_fsc_h = pick("FSC-H (singlets)", "fsc_h")
     ch_ssc_a = pick("SSC-A (granularity)", "ssc_a")
+    ch_ssc_w = st.selectbox("SSC-W (P1 gate)", all_channels,
+                            index=all_channels.index("SSC-W") if "SSC-W" in all_channels else 0)
     ch_green = pick("Green: 488 nm, 530/30", "green")
     ch_red = pick("Red: 561 nm, 610/20", "red")
 
 with st.sidebar.expander("Gating", expanded=True):
+    strategy = st.radio("Gate strategy", ["SSC-W window (P1)", "FSC/SSC + singlet (auto)"],
+                        help="SSC-W window reproduces the FACSDiva P1 gate on the SSC-W count histogram.")
+    gate_name = "P1"
+    if strategy.startswith("SSC-W"):
+        win_mode = st.radio("SSC-W window", ["Same for all samples", "Auto-detect per sample"],
+                            help="Auto-detect finds the main (single-cell) SSC-W peak of each sample and stops at the valley.")
+        c_lo, c_hi = st.columns(2)
+        w_lo = c_lo.number_input("P1 lower", 0.0, 262144.0, 61000.0, 500.0, disabled=win_mode != "Same for all samples")
+        w_hi = c_hi.number_input("P1 upper", 0.0, 262144.0, 73000.0, 500.0, disabled=win_mode != "Same for all samples")
+        st.caption("Doublets and budding cells have a larger SSC-W and form the second peak.")
+    st.markdown("**FSC/SSC + singlet settings**" if strategy.startswith("SSC-W") else "")
     fsc_min = st.number_input("FSC-A minimum (debris)", 0.0, 200000.0, 15000.0, 1000.0)
     ssc_min = st.number_input("SSC-A minimum (debris)", 0.0, 200000.0, 5000.0, 1000.0)
     dens = st.slider("Main-population density gate (fraction of events kept)", 0.50, 1.00, 0.90, 0.01,
                      help="Keeps the densest FSC/SSC region that holds this fraction of events. 1.00 disables it.")
     sing = st.slider("Singlet gate width (± robust SD of FSC-H/FSC-A)", 1.0, 6.0, 3.0, 0.25)
     sing_lower = st.checkbox("Only cut low FSC-H/FSC-A (doublets)", value=False)
+    if strategy.startswith("SSC-W"):
+        st.caption("These settings apply only to the FSC/SSC + singlet strategy.")
 
 with st.sidebar.expander("Analysis", expanded=True):
     stat = st.radio("Population statistic", ["median", "mean", "geo_mean"], horizontal=True,
@@ -153,9 +169,18 @@ def run_gate(name: str, _df: pd.DataFrame, key: str, gp_tuple):
 gp_tuple = (gp.fsc_a, gp.fsc_h, gp.ssc_a, gp.fsc_min, gp.ssc_min, gp.sat_max, gp.density_fraction,
             gp.singlet_mad, gp.singlet_use_lower_only)
 gates = {}
+windows = {}
 for n, f in fcs.items():
-    key = hashlib.md5(files[n][:4096] + str(len(files[n])).encode()).hexdigest()
-    gates[n] = run_gate(n, f.data, key, gp_tuple)
+    if strategy.startswith("SSC-W"):
+        if win_mode == "Same for all samples":
+            lo, hi = w_lo, w_hi
+        else:
+            lo, hi = auto_sscw_window(f.data[ch_ssc_w].values)
+        windows[n] = (lo, hi)
+        gates[n] = gate_sscw(f.data, ch_ssc_w, lo, hi)
+    else:
+        key = hashlib.md5(files[n][:4096] + str(len(files[n])).encode()).hexdigest()
+        gates[n] = run_gate(n, f.data, key, gp_tuple)
 
 summary = pd.DataFrame(
     [sample_summary(fcs[n], gates[n], ch_green, ch_red, ch_fsc_a, size_norm) for n in fcs]
@@ -172,10 +197,6 @@ if sheet_key not in st.session_state:
             "tube": [fcs[n].tube for n in fcs],
             "role": [guess_role(fcs[n].tube + " " + n) for n in fcs],
             "group": [replicate_group(fcs[n].tube) for n in fcs],
-            "OD600": [np.nan] * len(fcs),
-            "medium": ["SC"] * len(fcs),
-            "growth phase": ["mid-exponential"] * len(fcs),
-            "notes": [""] * len(fcs),
         }
     )
 
@@ -186,8 +207,8 @@ st.caption(
     f"cytometer {first_meta.get('$CYT', '-')} · {len(fcs)} files · green = `{ch_green}` · red = `{ch_red}`"
 )
 
-tab_sheet, tab_gate, tab_fl, tab_res, tab_help = st.tabs(
-    ["1 · Samples & metadata", "2 · Gating", "3 · Fluorescence", "4 · Results", "Method notes"]
+tab_sheet, tab_gate, tab_fl, tab_res, tab_rep, tab_help = st.tabs(
+    ["1 · Samples", "2 · Gating", "3 · Fluorescence", "4 · Results", "5 · Report (FACSDiva-style)", "Method notes"]
 )
 
 # --------------------------------------------------------------------------------------
@@ -198,7 +219,7 @@ with tab_sheet:
     st.write(
         "Assign each file a **role**. *Background* = untagged strains (BY4741, YDK901); *Reference* = "
         "strains of known intensity (ladder); *Sample* = your constructs. Files in the same **group** are "
-        "averaged as biological replicates. Record OD600, medium and growth phase for every measurement."
+        "averaged as biological replicates."
     )
     sheet = st.data_editor(
         st.session_state[sheet_key],
@@ -208,42 +229,10 @@ with tab_sheet:
         disabled=["file", "tube"],
         column_config={
             "role": st.column_config.SelectboxColumn(options=["Background", "Reference", "Sample", "Exclude"], required=True),
-            "OD600": st.column_config.NumberColumn(min_value=0.0, max_value=5.0, step=0.01, format="%.2f"),
-            "growth phase": st.column_config.SelectboxColumn(
-                options=["mid-exponential", "early exponential", "late exponential", "diauxic", "stationary"]),
         },
     )
     sheet = sheet.set_index("file")
 
-    # ---- protocol checks
-    st.subheader("Protocol checks")
-    checks = []
-    for f, r in sheet.iterrows():
-        if r.role == "Exclude":
-            continue
-        n = summary.loc[f, "singlets"]
-        if n < MIN_EVENTS:
-            checks.append(("⚠️", r.tube, f"only {fmt_int(n)} gated single cells (protocol asks for ≥ {MIN_EVENTS:,})"))
-        if pd.isna(r.OD600):
-            checks.append(("ℹ️", r.tube, "OD600 not recorded"))
-        elif not OD_RANGE[0] <= r.OD600 <= OD_RANGE[1]:
-            checks.append(("⚠️", r.tube, f"OD600 {r.OD600:.2f} outside mid-exponential window {OD_RANGE[0]}–{OD_RANGE[1]}"))
-        if r["growth phase"] != "mid-exponential":
-            checks.append(("⚠️", r.tube, f"growth phase is '{r['growth phase']}', not mid-exponential"))
-    used = sheet[sheet.role != "Exclude"]
-    if used["medium"].nunique() > 1:
-        checks.append(("⚠️", "all", f"samples were grown in different media: {', '.join(used['medium'].unique())}"))
-    if (sheet.role == "Background").sum() == 0:
-        checks.append(("❗", "all", "no Background strain (BY4741 / YDK901) assigned, so autofluorescence cannot be subtracted"))
-    if (sheet.role == "Reference").sum() == 0:
-        checks.append(("❗", "all", "no Reference strain assigned, so results cannot be expressed relative to the ladder"))
-    dates = {fcs[f].meta.get("$DATE") for f in used.index}
-    if len(dates) > 1:
-        checks.append(("⚠️", "all", f"files come from different dates/sessions: {', '.join(sorted(map(str, dates)))}"))
-    if checks:
-        st.dataframe(pd.DataFrame(checks, columns=["", "sample", "issue"]), hide_index=True, width="stretch")
-    else:
-        st.success("All protocol checks passed.")
 
 # keep roles etc. for downstream tabs
 roles = sheet["role"].to_dict()
@@ -260,14 +249,24 @@ def label(f):
 # --------------------------------------------------------------------------------------
 with tab_gate:
     st.subheader("Gating summary")
-    gtab = summary[["tube", "total_events", "cells", "singlets", "pct_singlets_of_total", "fsc_median"]].copy()
+    sscw_mode = strategy.startswith("SSC-W")
+    gtab = summary[["tube", "total_events", "singlets", "pct_singlets_of_total", "fsc_median"]].copy()
     gtab.insert(1, "role", gtab.index.map(roles))
-    gtab["≥10k gated"] = np.where(gtab.singlets >= MIN_EVENTS, "✅", "⚠️")
+    if sscw_mode:
+        gtab.insert(3, "P1 lower", [windows[f][0] for f in gtab.index])
+        gtab.insert(4, "P1 upper", [windows[f][1] for f in gtab.index])
+        gname, gpct = f"{gate_name} events", f"% {gate_name}"
+    else:
+        gtab.insert(3, "intact cells", summary["cells"])
+        gname, gpct = "single cells", "% single cells"
     st.dataframe(
-        gtab.rename(columns={"pct_singlets_of_total": "% singlets", "fsc_median": "median FSC-A"}),
+        gtab.rename(columns={"total_events": "all events", "singlets": gname, "pct_singlets_of_total": gpct,
+                             "fsc_median": "median FSC-A"}),
         width="stretch", hide_index=True,
-        column_config={"% singlets": st.column_config.NumberColumn(format="%.1f"),
-                       "median FSC-A": st.column_config.NumberColumn(format="%.0f")},
+        column_config={gpct: st.column_config.NumberColumn(format="%.1f"),
+                       "median FSC-A": st.column_config.NumberColumn(format="%.0f"),
+                       "P1 lower": st.column_config.NumberColumn(format="%.0f"),
+                       "P1 upper": st.column_config.NumberColumn(format="%.0f")},
     )
 
     sel = st.selectbox("Inspect sample", list(fcs), format_func=label)
@@ -275,37 +274,68 @@ with tab_gate:
     d = f.data
     rng = np.random.default_rng(0)
     idx = rng.choice(len(d), min(len(d), 15000), replace=False)
-    status = np.where(g.singlet_mask, "single cell", np.where(g.cells_mask, "doublet", "debris / outside"))
 
     c1, c2 = st.columns(2)
-    with c1:
-        dd = pd.DataFrame({"FSC-A": d[ch_fsc_a].values[idx], "SSC-A": d[ch_ssc_a].values[idx], "gate": status[idx]})
-        dd = dd[(dd["FSC-A"] > 0) & (dd["SSC-A"] > 0)]
-        fig = px.scatter(dd, x="FSC-A", y="SSC-A", color="gate", log_x=True, log_y=True, opacity=0.35,
-                         color_discrete_map={"single cell": "#1f6feb", "doublet": "#f0a202", "debris / outside": GREY},
-                         category_orders={"gate": ["single cell", "doublet", "debris / outside"]})
-        fig.update_traces(marker_size=3)
-        fig.update_layout(title="Gate 1 · intact cells (FSC-A vs SSC-A)", height=430, legend_title=None,
-                          margin=dict(l=10, r=10, t=50, b=10))
-        st.plotly_chart(fig, width="stretch")
-    with c2:
-        dd = pd.DataFrame({"FSC-A": d[ch_fsc_a].values[idx], "FSC-H": d[ch_fsc_h].values[idx], "gate": status[idx]})
-        dd = dd[dd.gate != "debris / outside"]
-        fig = px.scatter(dd, x="FSC-A", y="FSC-H", color="gate", opacity=0.35,
-                         color_discrete_map={"single cell": "#1f6feb", "doublet": "#f0a202"})
-        fig.update_traces(marker_size=3)
-        xm = np.array([0, float(dd["FSC-A"].quantile(0.999)) if len(dd) else 1])
-        for k, nm in ((g.ratio_lo, "lower"), (g.ratio_hi, "upper")):
-            if np.isfinite(k):
-                fig.add_trace(go.Scatter(x=xm, y=k * xm, mode="lines", line=dict(dash="dash", color="black", width=1),
-                                         name=f"{nm} ratio {k:.2f}", showlegend=False))
-        fig.update_layout(title="Gate 2 · singlets (FSC-H vs FSC-A)", height=430, legend_title=None,
-                          margin=dict(l=10, r=10, t=50, b=10))
-        st.plotly_chart(fig, width="stretch")
-    st.caption(
-        f"{fmt_int(g.total)} events → {fmt_int(g.n_cells)} intact cells → **{fmt_int(g.n_singlets)} single cells** "
-        f"({100*g.n_singlets/max(g.total,1):.1f} %). Singlet window FSC-H/FSC-A = {g.ratio_lo:.2f}–{g.ratio_hi:.2f}."
-    )
+    if sscw_mode:
+        lo, hi = windows[sel]
+        with c2:
+            w = d[ch_ssc_w].values
+            edges = np.linspace(0, 262144, 257)
+            h, _ = np.histogram(np.clip(w, 0, 262143), bins=edges)
+            ctr = (edges[:-1] + edges[1:]) / 2
+            fig = go.Figure()
+            fig.add_vrect(x0=lo, x1=hi, fillcolor="rgba(255,0,0,0.12)", line_width=1, line_color="red",
+                          annotation_text=gate_name, annotation_position="top left")
+            fig.add_trace(go.Bar(x=ctr, y=h, marker_color="#666666", marker_line_width=0, width=edges[1] - edges[0],
+                                 name="count"))
+            fig.update_layout(title=f"{gate_name} gate on {ch_ssc_w} (count histogram)", height=430, bargap=0,
+                              xaxis_title=ch_ssc_w, yaxis_title="Count", showlegend=False,
+                              margin=dict(l=10, r=10, t=50, b=10))
+            st.plotly_chart(fig, width="stretch")
+        with c1:
+            p1 = g.singlet_mask[idx]
+            dd = pd.DataFrame({"FSC-A": d[ch_fsc_a].values[idx], "SSC-A": d[ch_ssc_a].values[idx],
+                               "gate": np.where(p1, gate_name, "outside " + gate_name)})
+            fig = px.scatter(dd, x="FSC-A", y="SSC-A", color="gate",
+                             color_discrete_map={gate_name: "red", "outside " + gate_name: "black"},
+                             category_orders={"gate": ["outside " + gate_name, gate_name]})
+            fig.update_traces(marker_size=2.5)
+            fig.update_layout(title=f"FSC-A vs SSC-A ({gate_name} in red)", height=430, legend_title=None,
+                              xaxis_range=[0, 262144], yaxis_range=[0, 262144], margin=dict(l=10, r=10, t=50, b=10))
+            st.plotly_chart(fig, width="stretch")
+        st.caption(f"{fmt_int(g.total)} events → **{fmt_int(g.n_singlets)} in {gate_name}** "
+                   f"({100*g.n_singlets/max(g.total,1):.1f} %). {gate_name} = {ch_ssc_w} {lo:,.0f}–{hi:,.0f}. "
+                   "Change the window in the sidebar.")
+    else:
+        status = np.where(g.singlet_mask, "single cell", np.where(g.cells_mask, "doublet", "debris / outside"))
+        with c1:
+            dd = pd.DataFrame({"FSC-A": d[ch_fsc_a].values[idx], "SSC-A": d[ch_ssc_a].values[idx], "gate": status[idx]})
+            dd = dd[(dd["FSC-A"] > 0) & (dd["SSC-A"] > 0)]
+            fig = px.scatter(dd, x="FSC-A", y="SSC-A", color="gate", log_x=True, log_y=True, opacity=0.35,
+                             color_discrete_map={"single cell": "#1f6feb", "doublet": "#f0a202", "debris / outside": GREY},
+                             category_orders={"gate": ["single cell", "doublet", "debris / outside"]})
+            fig.update_traces(marker_size=3)
+            fig.update_layout(title="Gate 1 · intact cells (FSC-A vs SSC-A)", height=430, legend_title=None,
+                              margin=dict(l=10, r=10, t=50, b=10))
+            st.plotly_chart(fig, width="stretch")
+        with c2:
+            dd = pd.DataFrame({"FSC-A": d[ch_fsc_a].values[idx], "FSC-H": d[ch_fsc_h].values[idx], "gate": status[idx]})
+            dd = dd[dd.gate != "debris / outside"]
+            fig = px.scatter(dd, x="FSC-A", y="FSC-H", color="gate", opacity=0.35,
+                             color_discrete_map={"single cell": "#1f6feb", "doublet": "#f0a202"})
+            fig.update_traces(marker_size=3)
+            xm = np.array([0, float(dd["FSC-A"].quantile(0.999)) if len(dd) else 1])
+            for k in (g.ratio_lo, g.ratio_hi):
+                if np.isfinite(k):
+                    fig.add_trace(go.Scatter(x=xm, y=k * xm, mode="lines", line=dict(dash="dash", color="black", width=1),
+                                             showlegend=False))
+            fig.update_layout(title="Gate 2 · singlets (FSC-H vs FSC-A)", height=430, legend_title=None,
+                              margin=dict(l=10, r=10, t=50, b=10))
+            st.plotly_chart(fig, width="stretch")
+        st.caption(
+            f"{fmt_int(g.total)} events → {fmt_int(g.n_cells)} intact cells → **{fmt_int(g.n_singlets)} single cells** "
+            f"({100*g.n_singlets/max(g.total,1):.1f} %). Singlet window FSC-H/FSC-A = {g.ratio_lo:.2f}–{g.ratio_hi:.2f}."
+        )
 
 # --------------------------------------------------------------------------------------
 # Tab 3: fluorescence distributions
@@ -451,18 +481,65 @@ with tab_res:
 
     # ---- downloads
     st.subheader("Export")
-    meta_cols = sheet[["OD600", "medium", "growth phase", "notes"]]
-    out = res.join(meta_cols)
-    out["gating"] = (f"FSC-A>{fsc_min:g}, SSC-A>{ssc_min:g}, density {dens:.2f}, singlet ±{sing:g} rSD"
-                     + (", size-normalised" if size_norm else ""))
+    out = res.copy()
+    if strategy.startswith("SSC-W"):
+        out["gating"] = [f"{gate_name}: {ch_ssc_w} {windows[f][0]:.0f}-{windows[f][1]:.0f}" for f in out.index]
+    else:
+        out["gating"] = f"FSC-A>{fsc_min:g}, SSC-A>{ssc_min:g}, density {dens:.2f}, singlet ±{sing:g} rSD"
+    if size_norm:
+        out["gating"] += ", size-normalised"
     out["statistic"] = stat
     c1, c2, c3 = st.columns(3)
     c1.download_button("Per-sample results (CSV)", out.to_csv().encode(), "facs_results_per_sample.csv", "text/csv")
     c2.download_button("Replicate means (CSV)", agg.to_csv().encode(), "facs_results_replicates.csv", "text/csv")
     gated_sel = st.selectbox("Gated single-cell events for", list(fcs), format_func=label, key="dl_sel")
-    ev = fcs[gated_sel].data.loc[gates[gated_sel].singlet_mask, [ch_fsc_a, ch_fsc_h, ch_ssc_a, ch_green, ch_red]]
+    ev = fcs[gated_sel].data.loc[gates[gated_sel].singlet_mask, list(dict.fromkeys([ch_fsc_a, ch_fsc_h, ch_ssc_a, ch_ssc_w, ch_green, ch_red]))]
     c3.download_button(f"Gated events: {label(gated_sel)} (CSV)", ev.to_csv(index=False).encode(),
                        f"gated_{Path(gated_sel).stem}.csv", "text/csv")
+
+# --------------------------------------------------------------------------------------
+# Tab 5: FACSDiva-style report
+# --------------------------------------------------------------------------------------
+REP_CH = dict(fsc_a=ch_fsc_a, ssc_a=ch_ssc_a, ssc_w=ch_ssc_w, green=ch_green, red=ch_red)
+
+
+def gate_bounds(fname):
+    return windows.get(fname, (np.nan, np.nan))
+
+
+@st.cache_data(show_spinner=False, max_entries=64)
+def report_png(fname, mask_key, lo, hi, ch_key, _f, _mask):
+    return fig_to_bytes(diva_figure(_f, _mask, lo, hi, dict(ch_key), gate_name), "png", 150)
+
+
+with tab_rep:
+    st.subheader("FACSDiva-style report")
+    st.write(f"One page per tube: FSC-A vs SSC-A, the {ch_ssc_w} count histogram with the {gate_name} gate, "
+             f"green and red histograms of {gate_name}, red vs green, and the population statistics.")
+    if not strategy.startswith("SSC-W"):
+        st.info("The report draws the SSC-W gate. Switch the sidebar gate strategy to 'SSC-W window (P1)'. "
+                "Until then, the report shows the FSC/SSC + singlet population as P1 without gate lines.")
+    rsel = st.selectbox("Sample", list(fcs), format_func=label, key="rep_sel")
+    lo, hi = gate_bounds(rsel)
+    mask = gates[rsel].singlet_mask
+    mkey = hashlib.md5(mask.tobytes()).hexdigest()
+    png = report_png(rsel, mkey, lo, hi, tuple(REP_CH.items()), fcs[rsel], mask)
+    c1, c2 = st.columns([3, 1])
+    c1.image(png, width="stretch")
+    with c2:
+        st.download_button("PNG (this sample)", png, f"report_{Path(rsel).stem}.png", "image/png")
+        pdf1 = fig_to_bytes(diva_figure(fcs[rsel], mask, lo, hi, REP_CH, gate_name), "pdf")
+        st.download_button("PDF (this sample)", pdf1, f"report_{Path(rsel).stem}.pdf", "application/pdf")
+        st.markdown("---")
+        which = st.radio("Batch PDF", ["All samples", "Exclude 'Exclude' role"], index=1)
+        if st.button("Build PDF report"):
+            todo = list(fcs) if which == "All samples" else active
+            with st.spinner(f"Rendering {len(todo)} pages…"):
+                st.session_state["batch_pdf"] = multi_pdf(
+                    diva_figure(fcs[n], gates[n].singlet_mask, *gate_bounds(n), REP_CH, gate_name) for n in todo)
+        if "batch_pdf" in st.session_state:
+            st.download_button("Download PDF report", st.session_state["batch_pdf"], "facs_report_all_samples.pdf",
+                               "application/pdf")
 
 # --------------------------------------------------------------------------------------
 # Method notes
@@ -471,9 +548,12 @@ with tab_help:
     st.markdown(
         f"""
 ### Protocol implemented
-* **Gate 1, intact cells:** events above the FSC-A / SSC-A debris thresholds and below saturation, then the
+* **SSC-W gate (P1, default):** single cells form the first, narrow peak of the SSC-W count histogram.
+  Doublets and budding cells have a wider SSC signal and form the second peak. P1 is a window on this
+  histogram, either the same for all samples (FACSDiva-style) or auto-detected per sample (main peak down to the valley).
+* **Alternative strategy, gate 1 (intact cells):** events above the FSC-A / SSC-A debris thresholds and below saturation, then the
   densest connected region in log(FSC-A) × log(SSC-A) holding the chosen fraction of events (default 90 %).
-* **Gate 2, singlets:** doublets have a lower FSC-H / FSC-A ratio. Events within ± *k* robust SD
+* **Alternative strategy, gate 2 (singlets):** doublets have a lower FSC-H / FSC-A ratio. Events within ± *k* robust SD
   (1.4826 × MAD) of the median ratio are kept.
 * **Channels:** green = `{ch_green}` (488 nm, 530/30), red = `{ch_red}` (561 nm, 610/20). Canto float data are linear.
 * **Background subtraction:** the chosen statistic (default median) of the untagged strain(s) (BY4741, YDK901) is
@@ -482,10 +562,8 @@ with tab_help:
   Optionally, calibrate against a ladder of known intensities (least-squares line through the origin).
 * **Noise:** CV = σ/μ; robust CV = (P84 − P16)/2/median; autofluorescence-corrected CV removes background variance.
   Size normalisation (÷ FSC-A) reduces extrinsic noise from cell-size differences.
-* **QC:** ≥ {MIN_EVENTS:,} gated events, OD600 {OD_RANGE[0]}–{OD_RANGE[1]}, mid-exponential phase, one medium, one session.
 
 ### Tips
-* Keep all strains in the same growth phase. Autofluorescence and expression change with growth phase.
 * Measure background strains and the reference ladder in the **same session** as your samples.
 * mScarlet-type RFPs can spill slightly into the green channel. Check the green-vs-red plot of the red-only strains.
 """
