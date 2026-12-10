@@ -1,5 +1,5 @@
 """
-Yeast reporter FACS analyser (Streamlit)
+FACS analyser (Streamlit)
 
 Run:  streamlit run app.py
 """
@@ -30,7 +30,7 @@ from facs_core import (
 )
 from report import diva_figure, fig_to_bytes, multi_pdf
 
-st.set_page_config(page_title="Yeast Reporter FACS Analyser", page_icon="🧫", layout="wide")
+st.set_page_config(page_title="FACS Analyser", layout="wide")
 
 GREEN = "#2a9d4b"
 RED = "#d1495b"
